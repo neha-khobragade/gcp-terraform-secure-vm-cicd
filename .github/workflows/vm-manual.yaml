@@ -1,0 +1,93 @@
+name: VM Manual Operations
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment
+        type: choice
+        options: [dev, qa, prod]
+        required: true
+      action:
+        description: Action
+        type: choice
+        options: [plan, apply, destroy]
+        required: true
+      confirmation:
+        description: Type the word destroy to confirm a destroy
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  guard:
+    name: Check confirmation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop if destroy is not confirmed
+        env:
+          ACTION: ${{ inputs.action }}
+          CONFIRM: ${{ inputs.confirmation }}
+        run: |
+          if [ "$ACTION" = "destroy" ] && [ "$CONFIRM" != "destroy" ]; then
+            echo "Destroy needs the word 'destroy' in the confirmation box."
+            exit 1
+          fi
+          echo "Confirmation OK."
+
+  operate:
+    name: ${{ inputs.action }} on ${{ inputs.environment }}
+    needs: guard
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: vm-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: modules/compute_engine
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Login to GCP (keyless)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF }}
+          service_account: ${{ vars.TF_SA }}
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../environment/$ENV_NAME/compute_engine.hcl
+
+      - name: Terraform Plan
+        run: |
+          if [ "$ACTION" = "destroy" ]; then
+            terraform plan -destroy -no-color -var-file=../../environment/$ENV_NAME/compute_engine.tfvars -out=tfplan
+          else
+            terraform plan -no-color -var-file=../../environment/$ENV_NAME/compute_engine.tfvars -out=tfplan
+          fi
+
+      - name: Show plan on Summary page
+        run: |
+          {
+            echo "### $ACTION on $ENV_NAME"
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply the saved plan
+        if: inputs.action != 'plan'
+        run: terraform apply -auto-approve tfplan
